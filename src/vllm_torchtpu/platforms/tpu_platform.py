@@ -1209,6 +1209,14 @@ class TpuPlatform(Platform):
             and "DeepseekV4ForCausalLM" in vllm_config.model_config.architectures
         ):
             supported = ["BLHNC"]
+        elif (
+            backend is PallasBatchedRPAAttentionBackend
+            and vllm_envs.VLLM_KV_CACHE_LAYOUT is None
+            and vllm_config.cache_config.kv_cache_layout is None
+            and backend.prefers_seq_along_lane(vllm_config)
+        ):
+            logger.info("Preferring LBHNC to avoid FP8 KV padding.")
+            supported = ["LBHNC", "LBNHC"]
         layout = resolve_kv_cache_layout(vllm_config, [supported])
         # The hd64 kernel allocates HEAD_ALONG_SUBLANE pages even under HND.
         # ModelConfig.get_head_size() collapses differing layers with max(), so

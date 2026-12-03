@@ -96,6 +96,7 @@ def make_gdn_attention(monkeypatch):
         )
         vllm_config.parallel_config.tensor_parallel_size = tp_size
         vllm_config.cache_config.block_size = 256
+        vllm_config.cache_config.kv_cache_layout = "LBNHC"
         vllm_config.cache_config.mamba_block_size = 4096
         vllm_config.cache_config.mamba_cache_dtype = "bfloat16"
         vllm_config.cache_config.mamba_ssm_cache_dtype = "float32"

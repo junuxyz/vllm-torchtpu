@@ -142,8 +142,7 @@ class TestTpuCompilerCache:
         assert no_kv_base == no_kv_diff
 
     def test_tpu_hash_covers_vllm_kv_cache_layout(self, monkeypatch):
-        """vLLM resolves HND and LBHNC to one layout (one config hash), but the
-        pooled GDN op reads the raw value and builds a different program."""
+        """The TPU hash includes the raw VLLM_KV_CACHE_LAYOUT value."""
         from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
 
         def layout_hash(value):

@@ -50,7 +50,7 @@ def _build_cache(
         total_pages, page_size, num_kv_heads, head_dim, dtype, kv_layout=kv_layout
     )
     _, cache = wrapper.ragged_paged_attention(
-        jnp.zeros((kv_len, num_q_heads, head_dim), dtype),
+        jnp.zeros((kv_len, num_q_heads, head_dim), jnp.bfloat16),
         jnp.asarray(target_k, dtype),
         jnp.asarray(target_v, dtype),
         jnp.zeros(cache_shape, dtype),
@@ -67,19 +67,21 @@ def _build_cache(
 
 
 @pytest.mark.parametrize(
-    "kv_len, q_len, distribution",
+    "kv_len,q_len,distribution,page_size,num_kv_heads,dtype",
     [
-        (32, 16, (0, 0, 1)),
-        (33, 1, (1, 1, 1)),
-        (4096, 1, (1, 1, 1)),
+        (32, 16, (0, 0, 1), 128, 2, jnp.bfloat16),
+        (33, 1, (1, 1, 1), 128, 2, jnp.bfloat16),
+        (4096, 1, (1, 1, 1), 128, 2, jnp.bfloat16),
+        (257, 1, (1, 1, 1), 256, 1, jnp.float8_e4m3fn),
     ],
 )
-def test_seq_along_lane_matches_head_along_sublane(kv_len, q_len, distribution):
+def test_seq_along_lane_matches_head_along_sublane(
+    kv_len, q_len, distribution, page_size, num_kv_heads, dtype
+):
     rng = np.random.default_rng(0)
-    dtype = jnp.bfloat16
     head_dim = 128
-    num_kv_heads, num_q_heads = 2, 4
-    page_size, total_pages = 128, max(8, -(-kv_len // 16) + 1)
+    num_q_heads = 2 * num_kv_heads
+    total_pages = max(8, -(-kv_len // 16) + 1)
     pages_per_seq = total_pages
     sm_scale = head_dim**-0.5
     page_indices = jnp.arange(pages_per_seq, dtype=jnp.int32)
@@ -114,7 +116,7 @@ def test_seq_along_lane_matches_head_along_sublane(kv_len, q_len, distribution):
             sm_scale,
         )
         out, _ = wrapper.ragged_paged_attention(
-            jnp.asarray(query, dtype),
+            jnp.asarray(query, jnp.bfloat16),
             jnp.asarray(new_k, dtype),
             jnp.asarray(new_v, dtype),
             cache,

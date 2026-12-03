@@ -31,6 +31,7 @@ from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
+from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.block_major_pool import (
@@ -206,6 +207,7 @@ def gdn_attention_pooled_core_tpu(
     pool_block_tokens: int,
     recurrent_state_dtype: jnp.dtype,
     num_spec_tokens: int = 0,
+    seq_along_lane: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     return run_jax_gdn_attention_pooled(
         mixed_qkv,
@@ -233,6 +235,7 @@ def gdn_attention_pooled_core_tpu(
         recurrent_state_dtype=recurrent_state_dtype,
         mesh=mesh,
         num_spec_tokens=num_spec_tokens,
+        seq_along_lane=seq_along_lane,
     )
 
 
@@ -792,6 +795,8 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 pool_block_tokens=vllm_config.cache_config.block_size,
                 recurrent_state_dtype=recurrent_state_dtype,
                 num_spec_tokens=num_spec_tokens,
+                seq_along_lane=vllm_config.cache_config.get_resolved_kv_cache_layout()
+                is VllmKVCacheLayout.LBHNC,
             )
             if not block_major:
                 return result
@@ -901,6 +906,8 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 recurrent_state_dtype=recurrent_state_dtype,
                 prefill_ckpt_offsets=prefill_ckpt_offsets,
                 prefill_ckpt_indices=prefill_ckpt_indices,
+                seq_along_lane=vllm_config.cache_config.get_resolved_kv_cache_layout()
+                is VllmKVCacheLayout.LBHNC,
             )
             if not block_major:
                 return result

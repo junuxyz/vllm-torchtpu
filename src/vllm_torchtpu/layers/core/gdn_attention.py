@@ -23,7 +23,6 @@ import jax.numpy as jnp
 from jax.experimental.layout import Layout, with_layout_constraint
 from jax.experimental.pallas import tpu as pltpu
 from jax.sharding import PartitionSpec as P
-from vllm import envs
 
 from vllm_torchtpu.kernels.experimental.gdn_pcp_fused import (
     pcp_wrapper as gdn_pcp_fused_wrapper,
@@ -794,22 +793,18 @@ def run_jax_gdn_attention_pcp_tp_prefill(
 # ---------------------------------------------------------------
 
 
-def _is_seq_along_lane_pool() -> bool:
-    """True if pool uses the SEQ_ON_LANE
-    (nb, heads2, packed_d, pack, page_size) layout."""
-    return envs.VLLM_KV_CACHE_LAYOUT == "HND"
-
-
 def _as_logical_block_pool(
-    recurrent_state: jnp.ndarray, pool_block_tokens: int
+    recurrent_state: jnp.ndarray, pool_block_tokens: int, *, seq_along_lane: bool
 ) -> jnp.ndarray:
     """Reshape the attention-shaped pool so dim 0 is `num_logical_blocks`.
 
     `*pool_shape[-2:]` is kept untouched so the reshape is a free 0-copy one;
     the V3 kernel addresses each logical block through granule views.
+    `seq_along_lane` says whether the pool uses the SEQ_ALONG_LANE (LBHNC)
+    `(nb, heads2, packed_d, pack, page_size)` layout.
     """
     pool_shape = recurrent_state.shape
-    if _is_seq_along_lane_pool():
+    if seq_along_lane:
         # HND shape is (num_blocks, Kx2, D // P, P, kernel_block_size) with
         # `kernel_block_size` at dim -1; fold `split` into dim 1 since the
         # kernel only requires `dim 0 == num_logical_blocks`.
@@ -848,6 +843,7 @@ def run_jax_gdn_attention_pooled_local(
     pool_block_tokens: int,
     recurrent_state_dtype: jax.typing.DTypeLike = jnp.float32,
     num_spec_tokens: int = 0,
+    seq_along_lane: bool = False,
 ) -> tuple[jnp.ndarray, jnp.ndarray]:
     """GDN attention over the unified block pool.
 
@@ -859,7 +855,9 @@ def run_jax_gdn_attention_pooled_local(
     """
 
     pool_shape = recurrent_state.shape
-    pool = _as_logical_block_pool(recurrent_state, pool_block_tokens)
+    pool = _as_logical_block_pool(
+        recurrent_state, pool_block_tokens, seq_along_lane=seq_along_lane
+    )
 
     pool, output = gdn_v3_wrapper.fused_conv1d_gdn(
         mixed_qkv,
@@ -917,6 +915,7 @@ def run_jax_gdn_attention_pooled(
     num_spec_tokens: int = 0,
     prefill_ckpt_offsets: jnp.ndarray | None = None,
     prefill_ckpt_indices: jnp.ndarray | None = None,
+    seq_along_lane: bool = False,
 ) -> tuple[jnp.ndarray, jnp.ndarray]:
     """Runs GDN attention over the unified block pool, sharded on the mesh.
 
@@ -953,6 +952,8 @@ def run_jax_gdn_attention_pooled(
           checkpoint query offsets (0 for none).
         prefill_ckpt_indices: Optional (max_reqs,) int32 destination block IDs
           for prefill checkpoints (-1 for none).
+        seq_along_lane: Whether the pool uses the SEQ_ALONG_LANE (LBHNC)
+          attention page layout.
 
     Returns:
         A tuple containing:
@@ -1026,6 +1027,7 @@ def run_jax_gdn_attention_pooled(
         pool_block_tokens=pool_block_tokens,
         num_spec_tokens=num_spec_tokens,
         recurrent_state_dtype=recurrent_state_dtype,
+        seq_along_lane=seq_along_lane,
     )
     mapped_fn = jax.shard_map(
         p_run_jax_gdn_attention_pooled_local,
@@ -1081,6 +1083,7 @@ def run_jax_gdn_attention_pooled_pcp_prefill_projection(
     recurrent_state_dtype: jax.typing.DTypeLike = jnp.float32,
     prefill_ckpt_offsets: jnp.ndarray | None = None,
     prefill_ckpt_indices: jnp.ndarray | None = None,
+    seq_along_lane: bool = False,
 ) -> tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]:
     """Fused QKVZ projection, PCP exchange, and GDN over the unified pool.
 
@@ -1214,7 +1217,9 @@ def run_jax_gdn_attention_pooled_pcp_prefill_projection(
                 f"{weight_shard.shape[0]}."
             )
         pool_shape = pool_.shape
-        pool = _as_logical_block_pool(pool_, pool_block_tokens)
+        pool = _as_logical_block_pool(
+            pool_, pool_block_tokens, seq_along_lane=seq_along_lane
+        )
 
         pool, output, z = gdn_pcp_fused_wrapper.fused_qkvz_projection_pcp_gdn(
             local_hidden_states,

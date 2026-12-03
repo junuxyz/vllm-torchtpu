@@ -571,6 +571,117 @@ class TestTpuPlatform:
         else:
             TpuPlatform.check_and_update_config(vllm_config)
 
+    @pytest.mark.parametrize(
+        "env_layout,cache_dtype,kv_heads,head_sizes,block_size,is_hybrid,expected",
+        [
+            (None, "fp8", 1, (256,), None, False, "LBHNC"),
+            (None, "fp8", 1, (256,), None, True, "LBNHC"),
+            (None, "fp8", 1, (256,), 256, True, "LBHNC"),
+            (None, "fp8", 1, (256,), 512, False, "LBHNC"),
+            (None, "fp8", 1, (256,), 192, False, "LBNHC"),
+            (None, "fp8", 2, (256,), None, False, "LBNHC"),
+            (None, "auto", 1, (256,), None, False, "LBNHC"),
+            (None, "fp8", 1, (64,), None, False, "LBNHC"),
+            (None, "fp8", 1, (256, 512), None, False, "LBNHC"),
+            ("NHD", "fp8", 1, (256,), None, False, "LBNHC"),
+            ("HND", "fp8", 2, (256,), None, False, "LBHNC"),
+        ],
+    )
+    @patch("vllm_torchtpu.patch_registry.apply")
+    @patch(
+        "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
+    )
+    def test_custom_backend_prefers_lbhnc_for_padded_fp8_pages(
+        self,
+        mock_prepare_env,
+        mock_apply_patches,
+        vllm_config,
+        monkeypatch,
+        env_layout,
+        cache_dtype,
+        kv_heads,
+        head_sizes,
+        block_size,
+        is_hybrid,
+        expected,
+    ):
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+        monkeypatch.delenv("VLLM_TPU_BLOCK_MAJOR_KV", raising=False)
+        monkeypatch.setenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", "0")
+        if env_layout is None:
+            monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
+        else:
+            monkeypatch.setenv("VLLM_KV_CACHE_LAYOUT", env_layout)
+        vllm_config.attention_config.backend = AttentionBackendEnum.CUSTOM
+        vllm_config.model_config.is_hybrid = is_hybrid
+        vllm_config.model_config.architecture = (
+            "Qwen3_5ForConditionalGeneration" if is_hybrid else "LlamaForCausalLM"
+        )
+        vllm_config.model_config.get_head_size.return_value = max(head_sizes)
+        vllm_config.model_config.get_num_kv_heads.return_value = kv_heads
+        layers = [
+            SimpleNamespace(head_size=head_size, total_num_kv_heads=kv_heads)
+            for head_size in head_sizes
+        ]
+        arch_config = vllm_config.model_config.model_arch_config
+        arch_config.total_num_hidden_layers = len(layers)
+        arch_config.__getitem__.side_effect = layers.__getitem__
+        vllm_config.cache_config = CacheConfig(
+            cache_dtype=cache_dtype, block_size=block_size, enable_prefix_caching=False
+        )
+
+        TpuPlatform.check_and_update_config(vllm_config)
+
+        assert vllm_config.cache_config.kv_cache_layout == expected
+
+    @pytest.mark.parametrize(
+        "guard,expected",
+        [
+            ("kv_transfer", False),
+            ("pcp", False),
+            ("block_major", False),
+            ("draft_tp1", False),
+            ("draft_tp4", True),
+        ],
+    )
+    def test_prefers_seq_along_lane_guards(
+        self, vllm_config, monkeypatch, guard, expected
+    ):
+        from vllm_torchtpu.layers.adapter.attention import (
+            PallasBatchedRPAAttentionBackend,
+        )
+
+        monkeypatch.delenv("VLLM_TPU_BLOCK_MAJOR_KV", raising=False)
+        vllm_config.model_config.is_hybrid = False
+        vllm_config.model_config.get_num_kv_heads.return_value = 1
+        layers = [SimpleNamespace(head_size=256, total_num_kv_heads=1)]
+        arch_config = vllm_config.model_config.model_arch_config
+        arch_config.total_num_hidden_layers = 1
+        arch_config.__getitem__.side_effect = layers.__getitem__
+        vllm_config.cache_config = CacheConfig(
+            cache_dtype="fp8", block_size=None, enable_prefix_caching=False
+        )
+        if guard == "kv_transfer":
+            vllm_config.kv_transfer_config = MagicMock()
+        elif guard == "pcp":
+            vllm_config.parallel_config.prefill_context_parallel_size = 2
+        elif guard == "block_major":
+            monkeypatch.setenv("VLLM_TPU_BLOCK_MAJOR_KV", "1")
+        elif guard == "draft_tp1":
+            vllm_config.speculative_config = SimpleNamespace(
+                draft_tensor_parallel_size=1
+            )
+        elif guard == "draft_tp4":
+            vllm_config.speculative_config = SimpleNamespace(
+                draft_tensor_parallel_size=4
+            )
+
+        assert (
+            PallasBatchedRPAAttentionBackend.prefers_seq_along_lane(vllm_config)
+            is expected
+        )
+
     @pytest.mark.parametrize("batched_rpa", [True, False])
     @patch("vllm_torchtpu.patch_registry.apply")
     @patch(

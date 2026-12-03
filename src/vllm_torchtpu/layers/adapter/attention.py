@@ -61,6 +61,7 @@ from vllm_torchtpu.distributed.dcp import get_dcp_group as _get_dcp_group
 from vllm_torchtpu.dtype_utils import (
     TPU_STR_DTYPE_TO_TORCH_DTYPE as TPU_STR_DTYPE_TO_TORCH_DTYPE,
 )
+from vllm_torchtpu.gdn_pool_layout import unified_kv_layout_enabled_for_architecture
 from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
     DCP_AXIS_NAME,
     indexer_kv_layout,
@@ -834,9 +835,8 @@ class PallasBatchedRPAAttentionBackend(PallasAttentionBackend):
     `sharded_ragged_paged_attention()` to pick the batched kernel function.
     Any multiple of 128 is a valid page size for this kernel;
     `get_preferred_block_size` is overridden so the auto-selected default (no
-    `--block-size` given) stays at 256. Under `VLLM_KV_CACHE_LAYOUT=HND`, the
-    non-PCP kernel accepts only page size 128; PCP streaming retains support
-    for every multiple of 128 listed below.
+    `--block-size` given) stays at 256. This holds for both the LBNHC and
+    LBHNC layouts.
     """
 
     @staticmethod
@@ -855,6 +855,60 @@ class PallasBatchedRPAAttentionBackend(PallasAttentionBackend):
     @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[VllmKVCacheLayout, ...]:
         return (VllmKVCacheLayout.LBNHC, VllmKVCacheLayout.LBHNC)
+
+    @staticmethod
+    def prefers_seq_along_lane(vllm_config: VllmConfig) -> bool:
+        # Prefer LBHNC for padded FP8 pages on the regular batched-RPA path.
+        # LBNHC packs combined K and V heads into 32-bit words so a single
+        # FP8 KV head per rank wastes half the page on padding. LBHNC packs
+        # along head_dim instead.
+        cache_config = vllm_config.cache_config
+        model_config = vllm_config.model_config
+        parallel_config = vllm_config.parallel_config
+        speculative_config = vllm_config.speculative_config
+        if model_config is None or not _is_fp8_kv_cache_dtype(cache_config.cache_dtype):
+            return False
+
+        # Transferred caches need an agreed layout across engines. PCP and
+        # block-major pools use separate cache addressing paths.
+        if (
+            vllm_config.kv_transfer_config is not None
+            or parallel_config.prefill_context_parallel_size > 1
+            or envs.VLLM_TPU_BLOCK_MAJOR_KV
+        ):
+            return False
+        # TP=1 draft can use the local kernel, which cannot read LBHNC pages.
+        if (
+            speculative_config is not None
+            and speculative_config.draft_tensor_parallel_size == 1
+        ):
+            return False
+
+        arch_config = model_config.model_arch_config
+        layers = (arch_config[i] for i in range(arch_config.total_num_hidden_layers))
+        geometries = {(layer.head_size, layer.total_num_kv_heads) for layer in layers}
+        # Mixed geometries can rely on LBNHC-only sub-page packing, and the
+        # head_dim=64 kernel does not support LBHNC pages.
+        if len(geometries) != 1 or any(head_size == 64 for head_size, _ in geometries):
+            return False
+
+        # LBHNC pages must be a multiple of 128 tokens (the lane count). The
+        # block size is only final here if the user passed --block-size, or if
+        # the model is a hybrid that keeps its Mamba state in a separate pool.
+        # In every other case TPU later picks a block size that fits.
+        if cache_config.user_specified_block_size or (
+            model_config.is_hybrid
+            and not unified_kv_layout_enabled_for_architecture(
+                model_config.architecture
+            )
+        ):
+            num_lanes = pltpu.get_tpu_info_for_chip(get_chip_version(), 1).num_lanes
+            if cache_config.block_size % num_lanes != 0:
+                return False
+
+        kv_heads = model_config.get_num_kv_heads(parallel_config)
+        packing = get_dtype_packing(_resolve_kv_cache_dtype(cache_config.cache_dtype))
+        return (2 * kv_heads) % packing != 0
 
     @classmethod
     def get_shared_pool_shape(
