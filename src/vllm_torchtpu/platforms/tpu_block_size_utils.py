@@ -288,9 +288,6 @@ def _hybrid_mamba_state_layout(
     # reader of pool bytes (the kernel state plan and the Raiden manifest) is
     # sourced from the same helper, so slot sizing cannot use a different
     # dtype source without contradicting the physical layout.
-    #
-    # Shapes still come from the model class, which is a different kind of
-    # fact: kernel taps and head counts are architecture, not layout.
     dtypes = tuple(model_cls.get_mamba_state_dtype_from_config(vllm_config))
     if len(dtypes) != 2:
         raise ValueError(

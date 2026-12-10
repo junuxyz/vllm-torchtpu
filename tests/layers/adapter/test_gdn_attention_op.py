@@ -323,9 +323,11 @@ class TestVllmGatedDeltaNetAttention:
         assert local_spec.page_size_bytes == full_spec.page_size_bytes // 8
 
     def test_state_shape_drops_spec_decode_conv_rows(self):
-        """vLLM widens the conv state by num_spec rows for in-place GPU
-        rollback; TPU rolls back through state checkpoints, so the declared
-        conv state keeps only the kernel_size - 1 tap rows."""
+        """Check the TPU convolution state shape with speculative decoding.
+
+        TPU resumes decoding from the last accepted token's convolution
+        history, so the state keeps only kernel_size - 1 rows.
+        """
         attn = _qwen35_397b_gdn_attn("language_model.model.layers.0.linear_attn")
         attn.num_spec = 15
 
