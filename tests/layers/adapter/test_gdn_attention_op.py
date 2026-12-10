@@ -323,6 +323,17 @@ class TestVllmGatedDeltaNetAttention:
         assert local_spec.shapes[1][1:] == full_spec.shapes[1][1:]
         assert local_spec.page_size_bytes == full_spec.page_size_bytes // 8
 
+    def test_state_shape_drops_spec_decode_conv_rows(self):
+        """vLLM widens the conv state by num_spec rows for in-place GPU
+        rollback; TPU rolls back through state checkpoints, so the declared
+        conv state keeps only the kernel_size - 1 tap rows."""
+        attn = _qwen35_397b_gdn_attn("language_model.model.layers.0.linear_attn")
+        attn.num_spec = 15
+
+        conv_shape, _ = attn.get_state_shape()
+
+        assert conv_shape == (3, 1, 2 * 64 * 128 + 64 * 128)
+
     def test_get_kv_cache_spec_accounts_for_replicated_kq_heads(self):
         attn = _qwen38_gdn_attn("language_model.model.layers.0.linear_attn")
         attn.get_state_dtype = lambda: (torch.bfloat16, torch.float32)

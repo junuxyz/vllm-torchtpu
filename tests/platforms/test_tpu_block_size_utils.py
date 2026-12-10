@@ -108,6 +108,18 @@ class FakeConfiguredGdnModel:
         return (torch.bfloat16, torch.float32)
 
 
+class FakeSpecWidenedQwenMambaModel(FakeQwenMambaModel):
+    """Declares conv like upstream Qwen3.5: kernel_size - 1 + num_spec rows."""
+
+    @staticmethod
+    def get_mamba_state_shape_from_config(vllm_config):
+        num_spec = vllm_config.speculative_config.num_speculative_tokens
+        (taps, conv_dim), ssm_shape = (
+            FakeQwenMambaModel.get_mamba_state_shape_from_config(vllm_config)
+        )
+        return ((taps + num_spec, conv_dim), ssm_shape)
+
+
 class FakeCompactMambaModel:
     @staticmethod
     def get_mamba_state_shape_from_config(_):
@@ -504,6 +516,28 @@ def test_spec_ckpt_blocks_keep_block_size_independent_of_num_spec(
     # One checkpoint's 1056 tokens padded to this backend's 256-token
     # kernel block = 1280, versus 2560 for K=1 on the affine path.
     assert sizes[1] == 1280, sizes
+
+
+@pytest.mark.parametrize("num_spec", [2, 7, 15])
+def test_spec_decode_conv_rows_do_not_grow_the_block(
+    vllm_config, monkeypatch, num_spec
+):
+    """TPU rolls spec decode back through state checkpoints, so the num_spec
+    extra conv rows vLLM declares never hold data and must not size a block."""
+    monkeypatch.setenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", "1")
+    _configure_hybrid(vllm_config)
+    vllm_config.speculative_config = SimpleNamespace(num_speculative_tokens=num_spec)
+
+    _update(
+        vllm_config,
+        backend_cls=FakePlainAttentionBackend,
+        model_cls=FakeSpecWidenedQwenMambaModel,
+    )
+
+    # Same fit as without spec decode: SSM=1024 rows plus 3 FP32 conv rows
+    # (48 KiB -> 64 rows). Widened conv would take 128, 256 or 512 rows.
+    assert vllm_config.cache_config.block_size == 1088
+    assert vllm_config.cache_config.mamba_page_size_padded == 1088 * 1024
 
 
 def test_hybrid_mode_none_still_sizes_the_envelope_slot(vllm_config):

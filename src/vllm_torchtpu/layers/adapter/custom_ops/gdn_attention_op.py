@@ -43,7 +43,10 @@ from vllm_torchtpu.distributed.pcp import (
     get_pcp_rank,
     get_pcp_world_size,
 )
-from vllm_torchtpu.gdn_pool_layout import prefill_checkpoint_enabled
+from vllm_torchtpu.gdn_pool_layout import (
+    gdn_conv_state_shape_without_spec_rows,
+    prefill_checkpoint_enabled,
+)
 from vllm_torchtpu.kernels.experimental.gdn_pcp_fused import projection_scale
 from vllm_torchtpu.kernels.gdn.head_geometry import (
     GdnHeadGeometry,
@@ -553,11 +556,17 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         self,
     ) -> tuple[tuple[int, ...], tuple[int, ...]]:
         geometry = self.tp_head_geometry
+        conv_dim_axis = 0 if is_conv_state_dim_first() else -1
         conv_state_shape, temporal_state_shape = geometry.local_state_shapes(
             super().get_state_shape(),
             self.head_k_dim,
             self.head_v_dim,
-            conv_dim_axis=0 if is_conv_state_dim_first() else -1,
+            conv_dim_axis=conv_dim_axis,
+        )
+        conv_state_shape = gdn_conv_state_shape_without_spec_rows(
+            conv_state_shape,
+            kernel_size=self.conv_kernel_size,
+            conv_dim_axis=conv_dim_axis,
         )
         conv_state_shape = conv_state_shape[:-1] + (1, conv_state_shape[-1])
         return conv_state_shape, temporal_state_shape

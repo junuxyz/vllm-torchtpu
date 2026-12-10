@@ -22,6 +22,7 @@ from vllm_torchtpu.gdn_pool_layout import (
     QWEN_GDN_ARCHITECTURES,
     PooledGDNStateLayout,
     derive_pooled_gdn_state_layout,
+    gdn_conv_state_shape_without_spec_rows,
     pooled_gdn_state_dtypes,
     pooled_gdn_state_itemsize,
     unified_kv_layout_enabled_for_architecture,
@@ -229,12 +230,21 @@ def _hybrid_mamba_state_layout(
             hf_config.linear_num_value_heads,
             parallel_config.tensor_parallel_size,
         )
-        tp_local_shapes = geometry.local_state_shapes(
+        conv_dim_axis = 0 if is_conv_state_dim_first() else -1
+        conv_shape, ssm_shape = geometry.local_state_shapes(
             tp_local_shapes,
             hf_config.linear_key_head_dim,
             hf_config.linear_value_head_dim,
-            conv_dim_axis=0 if is_conv_state_dim_first() else -1,
+            conv_dim_axis=conv_dim_axis,
         )
+        # Match VllmGatedDeltaNetAttention.get_state_shape(), which drops the
+        # spec-decode conv rows the model class still declares.
+        conv_shape = gdn_conv_state_shape_without_spec_rows(
+            conv_shape,
+            kernel_size=hf_config.linear_conv_kernel_dim,
+            conv_dim_axis=conv_dim_axis,
+        )
+        tp_local_shapes = (conv_shape, ssm_shape)
     pcp_size = parallel_config.prefill_context_parallel_size
     if pcp_size > 1:
         if model_config.architecture in QWEN_GDN_ARCHITECTURES:
@@ -266,13 +276,7 @@ def _hybrid_mamba_state_layout(
     # dtype source without contradicting the physical layout.
     #
     # Shapes still come from the model class, which is a different kind of
-    # fact: kernel taps and head counts are architecture, not layout. They do
-    # carry the spec-decode conv widening, so under spec decode this is wider
-    # than `pooled_gdn_conv_state_bytes()`, which drops that widening on
-    # purpose (the pool rolls back via per-slot checkpoints instead). Keep it:
-    # `VllmGatedDeltaNetAttention.get_state_shape()` still declares the widened
-    # conv to vLLM, and the padded page has to cover what vLLM accounts for.
-    # Narrowing here means narrowing there in the same change.
+    # fact: kernel taps and head counts are architecture, not layout.
     dtypes = tuple(model_cls.get_mamba_state_dtype_from_config(vllm_config))
     if len(dtypes) != 2:
         raise ValueError(

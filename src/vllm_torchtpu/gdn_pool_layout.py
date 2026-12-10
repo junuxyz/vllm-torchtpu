@@ -124,6 +124,22 @@ def pooled_gdn_conv_state_bytes(*, kernel_size: int, conv_dim: int) -> int:
     )
 
 
+def gdn_conv_state_shape_without_spec_rows(
+    conv_shape: tuple[int, ...], *, kernel_size: int, conv_dim_axis: int
+) -> tuple[int, ...]:
+    """Drop vLLM's speculative rows from a 2D GDN conv state shape.
+
+    vLLM declares kernel_size - 1 + num_spec rows so GPU kernels can roll a
+    verify window back in place. TPU rolls back by selecting a per-slot state
+    checkpoint, so only the kernel_size - 1 tap rows ever hold data.
+    """
+    if len(conv_shape) != 2:
+        raise ValueError(f"expected a 2D GDN conv state shape, got {conv_shape}")
+    shape = list(conv_shape)
+    shape[1 if conv_dim_axis == 0 else 0] = kernel_size - 1
+    return tuple(shape)
+
+
 def pooled_gdn_ssm_state_bytes(
     *,
     num_v_heads: int,
